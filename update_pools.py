@@ -1,4 +1,4 @@
-#!/bin/env python3
+#!/usr/bin/env python3
 # Objective:
 # - Identify pool as individual vs clusters without relying on self-declared elections
 #   (which can easily be rigged using social nuances) from more than one source
@@ -9,147 +9,204 @@
 # - Any mismatch between providers is controlled at source and atleast raised via github issue by relevant pool operator.
 #
 # High-Level Flow:
-# - Download a list of all registered pools frm koios
-# - BalanceAnalytics and ADAStat provide their pool group information over API, download pool group information for each to adastat_js and balance_js respectively.
-#   Any manual additions to the list is in addendum.json, load it to manual_js.
-#   - balance_js : Those not recognised as part of a group have balance_js[<index for pool>].group = null
-#   - adastat_js : Those not recognised as part of a group are not in the list
-#   - manual_js : Those reported manually as cluster, SPaaS participant, etc.
-# - Process each pool in balance_js
-#   - If the pool is also present in adastat_js (which is list of pools who are also groups):
-#     - Add pool to group , preferring naming convention from balanceanalytics list
-#   - If adastat and balanceanalytics dont match, add it as discrepancy
-#   - If they agree on pool being single pool operator, add it to spo 
-# - Process each pool in adastat_js
-#   - Add any pools not listed in balance_js as discrepancy
-# - Process addendum.json
+# - Download the list of all registered pools from Koios.
+# - Download pool group information from BalanceAnalytics and ADAStat.
+#   Any manual additions are in addendum.json.
+#   - balance_js : pools not part of a group have group = null/SINGLEPOOL
+#   - adastat_js : pools not part of a cluster are not in the list
+#   - manual_js : clusters, SPaaS participants, etc. reported manually
+# - For each registered pool:
+#   - Record balanceanalytics_group and adastat_group (null when source has no entry)
+#   - Prefer BalanceAnalytics naming over ADAStat when both list a group
+#   - Fall back to ADAStat naming, then to addendum.json
+# - Second pass: for every ADAStat cluster, use the most common non-single
+#   BalanceAnalytics group name for the whole cluster (ties resolved by name).
+# - Write spos.json (all pools), pool_clusters.json (grouped pools) and
+#   singlepooloperators.json (pools that were not identified as part of a group).
 
-import json, os, jsbeautifier, traceback
-import urllib3
-http = urllib3.PoolManager()
-urllib3.disable_warnings()
-clustersf='pool_clusters.json'
-spof='singlepooloperators.json'
-addendumf='addendum.json'
-allf='spos.json'
+import json
+import sys
+import time
+import traceback
+from collections import Counter
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 
-def load_json(url):
-  resp = http.request('GET', url, redirect=True)
-  if str(resp.status) == "200":
-    obj = json.loads(resp.data)
-    return obj
-  else:
-    print("An error occurred while downloading group definition from url: " + url)
-    print("  " + str(resp.data))
-    exit
+import jsbeautifier
 
-def save_json(obj,jsonfile):
+KOIOS_POOL_LIST_URL = (
+  'https://api.koios.rest/api/v1/pool_list'
+  '?select=pool_id_bech32,ticker,pool_status&pool_status=eq.registered'
+  '&offset={offset}&limit={limit}&order=pool_id_bech32.asc'
+)
+ADASTAT_URL = 'https://api.adastat.net/rest/v1/poolclusters.json'
+BALANCE_ANALYTICS_URL = 'https://www.balanceanalytics.io/api/groupdata.json'
+clustersf = 'pool_clusters.json'
+spof = 'singlepooloperators.json'
+addendumf = 'addendum.json'
+allf = 'spos.json'
+
+def load_json(url, attempts=5, timeout=60):
+  """Download url and return its decoded JSON body, retrying transient failures."""
+  last_error = None
+  for attempt in range(1, attempts + 1):
+    try:
+      request = Request(url, headers={'User-Agent': 'pool_groups-updater'})
+      with urlopen(request, timeout=timeout) as response:
+        return json.loads(response.read())
+    except HTTPError as error:
+      last_error = error
+      # Only retry rate limiting and server-side errors
+      if error.code != 429 and error.code < 500:
+        break
+    except (URLError, TimeoutError, json.JSONDecodeError) as error:
+      last_error = error
+    if attempt < attempts:
+      print(f"Retrying {url} after error: {last_error} (attempt {attempt}/{attempts})")
+      time.sleep(attempt * 2)
+  raise RuntimeError(f"Unable to download {url}: {last_error}")
+
+def save_json(obj, jsonfile):
   """Save Object argument to JSON file argument."""
-  if obj == "":
-    return
-  with open(jsonfile, 'w') as f:
-    options = jsbeautifier.default_options()
-    options.indent_size = 2
-    options.preserve_newlines = False
-    f.write(jsbeautifier.beautify(json.dumps(obj,indent=2,sort_keys=True),options))
+  options = jsbeautifier.default_options()
+  options.indent_size = 2
+  options.preserve_newlines = False
+  with open(jsonfile, 'w', encoding='utf-8') as f:
+    f.write(jsbeautifier.beautify(json.dumps(obj, indent=2, sort_keys=True), options))
 
 def open_json(jsonfile):
   """Open JSON file argument and return it as object."""
-  if not os.path.isfile(jsonfile):
-    save_json({},jsonfile)
-  with open(jsonfile, 'r', encoding='utf-8') as f:
-    obj = json.load(f)
-  return obj
+  try:
+    with open(jsonfile, encoding='utf-8') as f:
+      return json.load(f)
+  except FileNotFoundError:
+    save_json({}, jsonfile)
+    return {}
+
+def previous_tickers():
+  """Map pool id to last published ticker, used when Koios metadata is missing."""
+  try:
+    with open(allf, encoding='utf-8') as f:
+      return {pool['pool_id_bech32']: pool.get('ticker') for pool in json.load(f)}
+  except (OSError, json.JSONDecodeError, TypeError, KeyError, AttributeError):
+    return {}
+
+def fetch_koios_pools(limit=1000):
+  """Return every registered pool reported by Koios, following pagination."""
+  pools = []
+  offset = 0
+  while offset <= 100000:
+    page = load_json(KOIOS_POOL_LIST_URL.format(offset=offset, limit=limit))
+    if not isinstance(page, list):
+      raise RuntimeError(f"Unexpected Koios pool_list response: {str(page)[:200]}")
+    pools.extend(page)
+    if len(page) < limit:
+      return pools
+    offset += limit
+  raise RuntimeError("Koios pool_list pagination did not terminate after 100000 pools")
 
 def main():
   try:
-    koios_pool_list = []
-
-    pool_range = range(0, 100000, 1000)
-    for offset in pool_range:
-      fetched = load_json('https://api.koios.rest/api/v1/pool_list?select=pool_id_bech32,ticker,pool_status&pool_status=eq.registered&offset=' + str(offset) + '&limit=1000&order=pool_id_bech32.asc')
-      koios_pool_list.extend(fetched)
-      if len(fetched) < 1000:
-        break
-
-    try:
-      adastat_js = load_json('https://api.adastat.net/rest/v1/poolclusters.json')
-      balance_js = load_json('https://www.balanceanalytics.io/api/groupdata.json')
-      #adastat_js = open_json('adastat.json')
-      #balance_js = open_json('balanceanalytics.json')
-    except Exception as e:
-      print ("ERROR!! Unable to download data from upstream. Exception: " + str(e) + str(traceback.print_exc()))
+    koios_pool_list = fetch_koios_pools()
+    adastat_js = load_json(ADASTAT_URL)
+    balance_js = load_json(BALANCE_ANALYTICS_URL)
     manual_js = open_json(addendumf)
-    spos, bal_groups, as_groups = {},{},{}
-    grplist, singlepooloperatorlist, spolist = [],[],[]
+
+    # Guard against empty upstream responses wiping out all definitions
+    if not koios_pool_list:
+      raise RuntimeError("Koios pool_list returned no pools")
+    if (not isinstance(balance_js, list) or not balance_js
+        or not isinstance(balance_js[0], dict)
+        or not balance_js[0].get('pool_group_json')):
+      raise RuntimeError("BalanceAnalytics returned no pool groups")
+    if not isinstance(adastat_js, dict) or not adastat_js.get('rows'):
+      raise RuntimeError("ADAStat returned no pool clusters")
+
+    # BalanceAnalytics: groups with a single pool are effectively single pool operators
+    bal_group_size = {}
+    for bal_pool in balance_js[0]['pool_group_json']:
+      group = bal_pool.get('pool_group')
+      if group is not None:
+        bal_group_size[group] = bal_group_size.get(group, 0) + 1
+    bal_by_pool = {}
+    for bal_pool in balance_js[0]['pool_group_json']:
+      poolid = bal_pool.get('pool_hash')
+      if poolid is None:
+        continue
+      group = bal_pool.get('pool_group')
+      if group is not None and bal_group_size[group] == 1:
+        group = 'SINGLEPOOL'
+      bal_by_pool.setdefault(poolid, group)
+
+    as_by_pool = {}
+    for row in adastat_js['rows']:
+      poolid = row.get('pool_id_bech32')
+      if poolid is None or row.get('cluster_name') is None:
+        continue
+      as_by_pool.setdefault(poolid, row['cluster_name'])
+
+    manual_by_pool = {}
+    for group_name, group in manual_js.items():
+      for poolid in group.get('pools', {}):
+        manual_by_pool[poolid] = group_name
+
+    prev_tickers = previous_tickers()
+    spos, as_groups = {}, {}
+    grplist, singlepooloperatorlist, spolist = [], [], []
 
     # for now start off assuming every pool is single-operator, until discovered to be otherwise
     for koios_pool in koios_pool_list:
       poolid = koios_pool['pool_id_bech32']
-      spos[poolid]={"pool_id_bech32": poolid, "ticker": koios_pool['ticker'], "group": None}
-      # Process Balance Analytics entries
-      bal_poollist=list(filter(lambda x:x['pool_hash']==poolid,balance_js[0]['pool_group_json']))
-      if len(bal_poollist) == 0:
-        spos[poolid]["balanceanalytics_group"] = None
-      else:
-        bal_pool = bal_poollist[0]
-        my_tmp_group_name=bal_pool['pool_group']
-        bal_group_members=list(filter(lambda x:x['pool_group']==my_tmp_group_name,balance_js[0]['pool_group_json']))
-        # special logic to treat groups with just 1 pool as SINGLEPOOL e.g. ADASTAT
-        if len(bal_group_members) == 1:
-          # print ("replacing " + bal_pool['pool_group'] + " with SINGLEPOOL")
-          bal_pool['pool_group'] = 'SINGLEPOOL';
-
-        spos[poolid]["balanceanalytics_group"] = bal_pool['pool_group']
-        if bal_pool['pool_group'] != 'SINGLEPOOL':
-          if bal_pool['pool_group'] not in bal_groups:
-            bal_groups[bal_pool['pool_group']] = []
-          bal_groups[bal_pool['pool_group']].append(poolid)
-          spos[poolid]["group"] = bal_pool['pool_group']
-      # Process adastat entries
-      as_poollist=list(filter(lambda x:x['pool_id_bech32']==poolid,adastat_js['rows']))
-      if len(as_poollist) == 0:
-        spos[poolid]["adastat_group"] = None
-      else:
-        as_pool = as_poollist[0] # Process ADAStat's list definition
-        spos[poolid]["adastat_group"] = as_pool['cluster_name']
-        if as_pool['cluster_name'] not in as_groups:
-          as_groups[as_pool['cluster_name']] = []
-        as_groups[as_pool['cluster_name']].append(poolid)
-        if spos[poolid]["group"] == None:
-          spos[poolid]["group"] = as_pool['cluster_name']
-      # Process addendum file
-      for poolgrp in manual_js:
-        for pool in manual_js[poolgrp]['pools']:
-          if pool == poolid: # Match found for manual addendum to override single pool operator definition
-            if poolid in spos and spos[poolid]["group"] == None:
-              spos[poolid]["group"]=poolgrp
+      bal_group = bal_by_pool.get(poolid)
+      as_group = as_by_pool.get(poolid)
+      group = None
+      # Prefer naming convention from BalanceAnalytics over ADAStat
+      if bal_group not in (None, 'SINGLEPOOL'):
+        group = bal_group
+      if as_group is not None:
+        as_groups.setdefault(as_group, []).append(poolid)
+        if group is None:
+          group = as_group
+      # Match found for manual addendum to override single pool operator definition
+      if group is None and poolid in manual_by_pool:
+        group = manual_by_pool[poolid]
+      spos[poolid] = {
+        "pool_id_bech32": poolid,
+        "ticker": koios_pool['ticker'] or prev_tickers.get(poolid),
+        "group": group,
+        "balanceanalytics_group": bal_group,
+        "adastat_group": as_group,
+      }
 
     # Loop through every pool in adastat group list, to fill in groupings from balance analytics
-    for as_grp in as_groups:
-      bal_grpname = None
-      for as_pool in as_groups[as_grp]:
-        if spos[as_pool]["balanceanalytics_group"] != "SINGLEPOOL" and spos[as_pool]["balanceanalytics_group"] != None:
-          bal_grpname = spos[as_pool]["balanceanalytics_group"]
-      for as_pool in as_groups[as_grp]:
-        if bal_grpname != None:
+    for as_pools in as_groups.values():
+      votes = Counter(
+        spos[p]['balanceanalytics_group'] for p in as_pools
+        if spos[p]['balanceanalytics_group'] not in (None, 'SINGLEPOOL')
+      )
+      if votes:
+        bal_grpname = min(votes.items(), key=lambda v: (-v[1], v[0]))[0]
+        for as_pool in as_pools:
           spos[as_pool]["group"] = bal_grpname
 
     for spo in sorted(spos):
       spolist.append(spos[spo])
-      if spos[spo]["group"] != None:
+      if spos[spo]["group"] is not None:
         grplist.append(spos[spo])
       else:
         singlepooloperatorlist.append(spos[spo])
 
     if len(grplist) <= 100:
-      print("Something went wrong, pool_group size was unexpectedly too low: " + str(len(grplist)) )
-      exit(1)
+      print("Something went wrong, pool_group size was unexpectedly too low: "
+            + str(len(grplist)))
+      sys.exit(1)
     save_json(spolist, allf)
     save_json(grplist, clustersf)
-    save_json(singlepooloperatorlist,spof)
+    save_json(singlepooloperatorlist, spof)
   except Exception as e:
-    print ("Exception: " + str(e) + str(traceback.print_exc()))
-    import sys
+    print("Exception: " + str(e))
+    traceback.print_exc()
     sys.exit(1)
-main()
+
+if __name__ == '__main__':
+  main()

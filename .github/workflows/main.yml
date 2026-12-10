@@ -4,29 +4,35 @@ on:
   schedule:
     - cron: '30 */12 * * *'
   workflow_dispatch:
-    inputs:
-      tags:
-        description: 'Trigger workflow manually' 
+
+permissions:
+  contents: write
 
 jobs:
   update_pools:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-    - uses: actions/checkout@v2
+    - uses: actions/checkout@v7
       with:
-        token:  ${{ secrets.GIT_CC }}
-    - uses: actions/setup-python@v2
+        token: ${{ secrets.GIT_CC }}
+    - uses: actions/setup-python@v7
       with:
-        python-version: 3.9
+        python-version: '3.15'
+        cache: pip
     - name: Update JSON files
       run: |
         python -m pip install --upgrade pip
-        pip install urllib3 jsbeautifier 
+        pip install -r requirements.txt
         python update_pools.py
     - name: Commit to repo
       run: |
-        git add .
         git config --global user.name 'cardano-bot'
         git config --global user.email '${{ secrets.GIT_EMAIL }}'
-        git commit -am "Scheduled update"
-        git push
+        git add -A
+        if git diff --cached --quiet; then
+          echo "No changes to commit"
+        else
+          git commit -m "Scheduled update"
+          git push
+        fi
