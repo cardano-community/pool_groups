@@ -1,0 +1,60 @@
+name: Prune Workflow Runs
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  actions: write
+
+concurrency:
+  group: prune-runs
+  cancel-in-progress: false
+
+jobs:
+  prune:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Delete runs beyond the newest 100
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          keep=100
+          max_delete=500
+          api="repos/${GITHUB_REPOSITORY}/actions/runs"
+
+          total=$(gh api "${api}?status=completed&per_page=1" --jq '.total_count')
+          if [ "${total}" -le "${keep}" ]; then
+            echo "Only ${total} completed runs, nothing to prune"
+            exit 0
+          fi
+
+          cutoff=$(gh api "${api}?status=completed&per_page=${keep}" --jq '.workflow_runs[-1].created_at')
+          echo "Keeping the newest ${keep} completed runs (created >= ${cutoff})"
+
+          deleted=0
+          while [ "${deleted}" -lt "${max_delete}" ]; do
+            ids=$(gh api "${api}?status=completed&created=%3C${cutoff}&per_page=100" \
+              --jq '.workflow_runs[].id')
+            if [ -z "${ids}" ]; then
+              break
+            fi
+            page_deleted=0
+            for id in ${ids}; do
+              if gh api -X DELETE "${api}/${id}" >/dev/null 2>&1; then
+                deleted=$((deleted + 1))
+                page_deleted=$((page_deleted + 1))
+              fi
+              if [ "${deleted}" -ge "${max_delete}" ]; then
+                break
+              fi
+            done
+            if [ "${page_deleted}" -eq 0 ]; then
+              echo "No runs deleted from this page, stopping"
+              break
+            fi
+          done
+          echo "Deleted ${deleted} run(s)"
